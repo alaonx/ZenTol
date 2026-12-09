@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Margin, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Vec2};
 use tol_core::{
     AnalysisReport, TemplateKind, TolProject, analyze_project, create_template_project,
     load_project, save_project,
@@ -14,14 +14,38 @@ use tol_export::{export_markdown, export_pdf, write_csv_file, write_markdown_fil
 use crate::canvas::CanvasState;
 use crate::charts::show_dashboard;
 use crate::i18n::Lang;
+use crate::shell_ext::sync_native_titlebar_theme;
+use crate::single_instance::SingleInstanceGuard;
 use crate::table::DimTableState;
 use crate::theme::{
-    ThemePalette, apply_zentol_theme, primary_btn, subtle_vsep, toolbar_btn, toolbar_toggle,
+    ThemePalette, apply_zentol_theme, mini_icon_btn, primary_btn, segment_tab, subtle_vsep,
+    toolbar_btn, toolbar_toggle,
 };
 use crate::updater::{
-    GITHUB_RELEASES_FALLBACK_URL, GITHUB_REPO_URL, UpdateCheckResult, check_latest_release,
+    GITHUB_ISSUES_URL, GITHUB_REPO_URL, UpdateCheckResult, check_latest_release,
     open_url_in_browser,
 };
+
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const APP_LICENSE: &str = "Apache-2.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutTab {
+    About,
+    Shortcuts,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    Done(UpdateCheckResult),
+}
+
+pub fn apply_theme(ctx: &egui::Context, dark: bool) {
+    apply_zentol_theme(ctx, dark);
+    let _ = sync_native_titlebar_theme(dark);
+}
 
 pub struct ZenTolApp {
     project: TolProject,
@@ -35,14 +59,18 @@ pub struct ZenTolApp {
     canvas_state: CanvasState,
     table_state: DimTableState,
 
-    // 弹窗开关
+    // 弹窗开关与标签页
     show_project_info: bool,
     show_about: bool,
+    about_tab: AboutTab,
 
-    // 手动更新检查
-    update_checking: bool,
+    // 手动更新检查（五态状态机）
+    update_state: UpdateUiState,
     update_rx: Option<Receiver<UpdateCheckResult>>,
-    update_result: Option<UpdateCheckResult>,
+
+    // 单实例守卫与原生标题栏同步状态
+    instance_guard: SingleInstanceGuard,
+    titlebar_synced: bool,
 
     // 状态提示 Toast
     toast: Option<(String, bool, Instant)>,
@@ -54,6 +82,8 @@ impl ZenTolApp {
         cc: &eframe::CreationContext<'_>,
         dark_theme: bool,
         initial_file: Option<PathBuf>,
+        open_about_on_start: bool,
+        instance_guard: SingleInstanceGuard,
     ) -> Self {
         let mut current_path = None;
         let mut toast = None;
@@ -64,7 +94,11 @@ impl ZenTolApp {
                     p
                 }
                 Err(e) => {
-                    toast = Some((format!("打开工程失败，已加载默认模板: {}", e), true, Instant::now()));
+                    toast = Some((
+                        format!("打开工程失败，已加载默认模板: {}", e),
+                        true,
+                        Instant::now(),
+                    ));
                     create_template_project(TemplateKind::BearingEndCap)
                 }
             }
@@ -102,10 +136,12 @@ impl ZenTolApp {
             canvas_state: CanvasState::default(),
             table_state: DimTableState::default(),
             show_project_info: false,
-            show_about: false,
-            update_checking: false,
+            show_about: open_about_on_start,
+            about_tab: AboutTab::About,
+            update_state: UpdateUiState::Idle,
             update_rx: None,
-            update_result: None,
+            instance_guard,
+            titlebar_synced: false,
             toast,
             app_icon_tex,
         }
@@ -292,11 +328,10 @@ impl ZenTolApp {
     }
 
     fn trigger_manual_update_check(&mut self, ctx: &egui::Context) {
-        if self.update_checking {
+        if matches!(self.update_state, UpdateUiState::Checking) {
             return;
         }
-        self.update_checking = true;
-        self.update_result = None;
+        self.update_state = UpdateUiState::Checking;
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         let ctx_clone = ctx.clone();
@@ -308,17 +343,140 @@ impl ZenTolApp {
         });
     }
 
+    fn poll_ipc_requests(&mut self, ctx: &egui::Context) {
+        let mut incoming = Vec::new();
+        while let Ok(paths) = self.instance_guard.rx.try_recv() {
+            incoming.extend(paths);
+        }
+        for path in incoming {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+                match self.canvas_state.load_backdrop_from_path(ctx, &path) {
+                    Ok(()) => {
+                        self.project.backdrop.image_path = Some(path.to_string_lossy().into_owned());
+                        self.project.backdrop.visible = true;
+                        self.unsaved = true;
+                        self.set_toast(
+                            self.lang.t("已加载装配剖面参考底图", "Loaded backdrop image"),
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            } else {
+                self.open_zentol_path(path);
+            }
+        }
+    }
+
     fn poll_background(&mut self) {
         if let Some(ref rx) = self.update_rx {
             if let Ok(res) = rx.try_recv() {
-                self.update_result = Some(res);
-                self.update_checking = false;
+                self.update_state = UpdateUiState::Done(res);
                 self.update_rx = None;
             }
         }
         if let Some((_, _, at)) = &self.toast {
             if at.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
+            }
+        }
+    }
+
+    fn paint_brand_icon(&self, ui: &mut egui::Ui, size: f32) {
+        if let Some(ref tex) = self.app_icon_tex {
+            ui.add(egui::Image::new((tex.id(), Vec2::splat(size))));
+        } else {
+            let _ = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+        }
+    }
+
+    fn rerun_monte_carlo(&mut self) {
+        self.project.mc_seed = self.project.mc_seed.wrapping_add(1);
+        self.recompute();
+        self.set_toast(
+            format!(
+                "{} ({} · {:.1} ms)",
+                self.lang.t("蒙特卡洛仿真完成", "Monte Carlo Done"),
+                self.report.mc.samples_count,
+                self.report.mc.elapsed_ms
+            ),
+            false,
+        );
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (cmd_n, cmd_o, cmd_s, cmd_shift_s, cmd_e, cmd_shift_c, f1, f5, alt_up, alt_down, esc) =
+            ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                let shift = i.modifiers.shift;
+                let alt = i.modifiers.alt;
+                (
+                    cmd && !shift && i.key_pressed(egui::Key::N),
+                    cmd && !shift && i.key_pressed(egui::Key::O),
+                    cmd && !shift && i.key_pressed(egui::Key::S),
+                    cmd && shift && i.key_pressed(egui::Key::S),
+                    cmd && !shift && i.key_pressed(egui::Key::E),
+                    cmd && shift && i.key_pressed(egui::Key::C),
+                    i.key_pressed(egui::Key::F1),
+                    i.key_pressed(egui::Key::F5),
+                    alt && i.key_pressed(egui::Key::ArrowUp),
+                    alt && i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+
+        if f1 {
+            self.show_about = !self.show_about;
+            if self.show_about {
+                self.about_tab = AboutTab::About;
+            }
+            return;
+        }
+        if self.show_about {
+            return;
+        }
+        if cmd_n {
+            self.new_blank_project();
+        } else if cmd_o {
+            self.open_zentol_dialog();
+        } else if cmd_shift_s {
+            self.save_current(true);
+        } else if cmd_s {
+            self.save_current(false);
+        } else if cmd_e {
+            self.export_pdf_dialog();
+        } else if cmd_shift_c {
+            self.copy_summary_clipboard();
+        } else if f5 {
+            self.rerun_monte_carlo();
+        } else if !ctx.egui_wants_keyboard_input() && (alt_up || alt_down) {
+            if let Some(idx) = self.selected_dim {
+                if alt_up && idx > 0 && idx < self.project.dims.len() {
+                    self.project.dims.swap(idx, idx - 1);
+                    self.table_state.quick_spec_bufs.clear();
+                    self.selected_dim = Some(idx - 1);
+                    self.unsaved = true;
+                    self.recompute();
+                } else if alt_down && idx + 1 < self.project.dims.len() {
+                    self.project.dims.swap(idx, idx + 1);
+                    self.table_state.quick_spec_bufs.clear();
+                    self.selected_dim = Some(idx + 1);
+                    self.unsaved = true;
+                    self.recompute();
+                }
+            }
+        } else if esc {
+            if self.show_project_info {
+                self.show_project_info = false;
+            } else if self.table_state.iso_popup.open {
+                self.table_state.iso_popup.open = false;
+            } else if self.table_state.gbt_popup.open {
+                self.table_state.gbt_popup.open = false;
             }
         }
     }
@@ -462,23 +620,14 @@ impl ZenTolApp {
                     }
 
                     if primary_btn(ui, p, self.lang.t("重跑仿真", "Run MC")).clicked() {
-                        self.project.mc_seed = self.project.mc_seed.wrapping_add(1);
-                        self.recompute();
-                        self.set_toast(
-                            format!(
-                                "{} ({} · {:.1} ms)",
-                                self.lang.t("蒙特卡洛仿真完成", "Monte Carlo Done"),
-                                self.report.mc.samples_count,
-                                self.report.mc.elapsed_ms
-                            ),
-                            false,
-                        );
+                        self.rerun_monte_carlo();
                     }
 
                     // 右侧：中英切换 / 主题切换 / 关于
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toolbar_btn(ui, p, self.lang.t("关于", "About"), true).clicked() {
                             self.show_about = true;
+                            self.about_tab = AboutTab::About;
                         }
                         let theme_lbl = if self.dark_theme {
                             self.lang.t("浅色", "Light")
@@ -487,7 +636,7 @@ impl ZenTolApp {
                         };
                         if toolbar_toggle(ui, p, self.dark_theme, theme_lbl).clicked() {
                             self.dark_theme = !self.dark_theme;
-                            apply_zentol_theme(&ctx, self.dark_theme);
+                            apply_theme(&ctx, self.dark_theme);
                         }
                         let lang_lbl = match self.lang {
                             Lang::Zh => "EN",
@@ -592,133 +741,605 @@ impl ZenTolApp {
         if !self.show_about {
             return;
         }
-        let mut open = self.show_about;
-        egui::Window::new(self.lang.t("关于 ZenTol", "About ZenTol"))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(390.0)
+        let backdrop = if self.dark_theme {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 128)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 72)
+        };
+        let card_shadow = egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.dark_theme { 150 } else { 42 }),
+        };
+        let modal_frame = egui::Frame::new()
+            .fill(p.surface_elevated)
+            .stroke(Stroke::new(1.0, p.border_strong))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow)
+            .inner_margin(Margin::same(18));
+
+        let mut close_now = false;
+        let modal = egui::Modal::new(egui::Id::new("about_zentol_modal"))
+            .frame(modal_frame)
+            .backdrop_color(backdrop)
             .show(ctx, |ui| {
+                ui.set_width(430.0);
+
+                // 顶栏：左侧「关于 / 快捷键」双标签胶囊，右侧极简关闭按钮
                 ui.horizontal(|ui| {
-                    if let Some(ref tex) = self.app_icon_tex {
-                        ui.image((tex.id(), Vec2::splat(48.0)));
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("ZenTol v{}", env!("CARGO_PKG_VERSION")))
-                                .size(16.0)
-                                .strong()
-                                .color(p.accent),
-                        );
-                        ui.label(
-                            egui::RichText::new(self.lang.t(
-                                "可视化 1D 尺寸链与百万次蒙特卡洛公差分析器",
-                                "Visual 1D Tolerance Stack-up & Monte Carlo Analyzer",
-                            ))
-                            .size(12.0)
-                            .color(p.text_secondary),
-                        );
-                        ui.label(
-                            egui::RichText::new("Apache-2.0 · 100% Offline · Pure Rust + egui")
-                                .size(11.0)
-                                .color(p.text_muted),
-                        );
+                    egui::Frame::new()
+                        .fill(p.surface_subtle)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if segment_tab(
+                                ui,
+                                p,
+                                self.about_tab == AboutTab::About,
+                                self.lang.t("关于", "About"),
+                            )
+                            .clicked()
+                            {
+                                self.about_tab = AboutTab::About;
+                            }
+                            if segment_tab(
+                                ui,
+                                p,
+                                self.about_tab == AboutTab::Shortcuts,
+                                self.lang.t("快捷键", "Shortcuts"),
+                            )
+                            .clicked()
+                            {
+                                self.about_tab = AboutTab::Shortcuts;
+                            }
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if mini_icon_btn(
+                            ui,
+                            p,
+                            "×",
+                            false,
+                            self.lang.t("关闭 (Esc)", "Close (Esc)"),
+                        )
+                        .clicked()
+                        {
+                            close_now = true;
+                        }
                     });
                 });
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(14.0);
 
-                ui.label(
-                    egui::RichText::new(self.lang.t(
-                        "隐私承诺：日常计算与图纸导出 100% 离线，绝不后台联网；仅在您点击下方按钮时查询 GitHub Releases 版本信息。",
-                        "Privacy: 100% offline by default. Network access happens only when you manually click Check Updates.",
-                    ))
-                    .size(11.2)
-                    .color(p.text_secondary),
-                );
+                match self.about_tab {
+                    AboutTab::About => {
+                        // 1. 品牌标识头：Logo + ZenTol + 版本/协议胶囊 + 产品定位
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            self.paint_brand_icon(ui, 52.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    ui.label(
+                                        egui::RichText::new("ZenTol")
+                                            .size(20.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    paint_pill(
+                                        ui,
+                                        p.accent_soft,
+                                        Some(p.accent_border),
+                                        p.accent_text,
+                                        APP_VERSION,
+                                    );
+                                    paint_pill(
+                                        ui,
+                                        p.surface_subtle,
+                                        Some(p.border),
+                                        p.text_secondary,
+                                        APP_LICENSE,
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(self.lang.t(
+                                        "可视化 1D 尺寸链与百万次蒙特卡洛公差分析器",
+                                        "Visual 1D Tolerance Stack-up & Monte Carlo Analyzer",
+                                    ))
+                                    .size(13.0)
+                                    .color(p.text_secondary),
+                                );
+                            });
+                        });
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let check_lbl = if self.update_checking {
-                        self.lang.t("检查中...", "Checking...")
-                    } else {
-                        self.lang.t("检查更新", "Check Updates")
-                    };
-                    if ui
-                        .add_enabled(!self.update_checking, egui::Button::new(check_lbl))
-                        .clicked()
-                    {
-                        self.trigger_manual_update_check(ctx);
-                    }
-                    if toolbar_btn(ui, p, "GitHub", true).clicked() {
-                        open_url_in_browser(GITHUB_REPO_URL);
-                    }
-                    if toolbar_btn(ui, p, "Releases", true).clicked() {
-                        open_url_in_browser(GITHUB_RELEASES_FALLBACK_URL);
-                    }
-                });
+                        ui.add_space(16.0);
 
-                if let Some(ref res) = self.update_result {
-                    ui.add_space(6.0);
-                    match res {
-                        UpdateCheckResult::UpToDate { latest_tag } => {
-                            let msg = match latest_tag {
-                                Some(t) => format!(
-                                    "{} ({})",
-                                    self.lang.t("当前已是最新版本", "Already up to date"),
-                                    t
-                                ),
-                                None => self
-                                    .lang
-                                    .t("当前已是最新版本", "Already up to date")
-                                    .to_string(),
-                            };
-                            ui.label(egui::RichText::new(msg).color(p.success));
-                        }
-                        UpdateCheckResult::Available(info) => {
+                        // 2. 开源仓库、问题反馈与手动检查更新卡片
+                        egui::Frame::new()
+                            .fill(p.surface_subtle)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 8.0;
+
+                                // 行 1：GitHub 开源仓库 + 复制按钮
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.lang.t("开源仓库", "Repository"))
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    let link = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new("github.com/alaonx/ZenTol")
+                                                    .size(12.5)
+                                                    .color(p.accent_text),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "{} {}",
+                                            self.lang.t("在浏览器中打开", "Open in browser"),
+                                            GITHUB_REPO_URL
+                                        ));
+                                    if link.clicked() {
+                                        open_url_in_browser(GITHUB_REPO_URL);
+                                        self.set_toast(
+                                            self.lang.t(
+                                                "正在浏览器打开 GitHub 开源仓库",
+                                                "Opening GitHub repository in browser",
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(
+                                                            self.lang.t("复制", "Copy"),
+                                                        )
+                                                        .size(11.5)
+                                                        .color(p.text_secondary),
+                                                    )
+                                                    .min_size(Vec2::new(46.0, 22.0)),
+                                                )
+                                                .on_hover_text(self.lang.t(
+                                                    "复制 GitHub 仓库地址",
+                                                    "Copy GitHub repository URL",
+                                                ))
+                                                .clicked()
+                                            {
+                                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                                    let _ = cb.set_text(GITHUB_REPO_URL.to_string());
+                                                    self.set_toast(
+                                                        format!(
+                                                            "{}: {}",
+                                                            self.lang.t(
+                                                                "已复制仓库地址",
+                                                                "Copied repository URL"
+                                                            ),
+                                                            GITHUB_REPO_URL
+                                                        ),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.separator();
+
+                                // 行 2：问题反馈 (GitHub Issues)
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.lang.t("问题反馈", "Feedback"))
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    let issue_link = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(self.lang.t(
+                                                    "GitHub Issues · 反馈公差算法或功能建议",
+                                                    "GitHub Issues · Report bugs or suggestions",
+                                                ))
+                                                .size(12.5)
+                                                .color(p.accent_text),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "{} {}",
+                                            self.lang.t("在浏览器中打开", "Open in browser"),
+                                            GITHUB_ISSUES_URL
+                                        ));
+                                    if issue_link.clicked() {
+                                        open_url_in_browser(GITHUB_ISSUES_URL);
+                                        self.set_toast(
+                                            self.lang.t(
+                                                "正在浏览器打开 GitHub Issues",
+                                                "Opening GitHub Issues in browser",
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("↗")
+                                                    .size(12.0)
+                                                    .color(p.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+
+                                ui.separator();
+
+                                // 行 3：纯手动检查更新（五态：Idle / Checking / UpToDate / Available / Failed）
+                                let mut trigger_check = false;
+                                let mut open_download: Option<String> = None;
+                                let mut release_summary: Option<String> = None;
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.lang.t("版本更新", "Updates"))
+                                            .size(12.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+                                    match &self.update_state {
+                                        UpdateUiState::Idle => {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} {}",
+                                                    self.lang.t("当前", "Current"),
+                                                    APP_VERSION
+                                                ))
+                                                .size(12.0)
+                                                .color(p.text_secondary),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(self.lang.t(
+                                                                    "检查更新",
+                                                                    "Check Updates",
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(p.text_primary),
+                                                            )
+                                                            .min_size(Vec2::new(64.0, 22.0)),
+                                                        )
+                                                        .on_hover_text(self.lang.t(
+                                                            "手动查询 GitHub Releases 是否有新版本（不会在后台自动联网）",
+                                                            "Manually query GitHub Releases (never connects in the background)",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        trigger_check = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        UpdateUiState::Checking => {
+                                            ui.spinner();
+                                            ui.label(
+                                                egui::RichText::new(self.lang.t(
+                                                    "正在检查 GitHub 最新版本...",
+                                                    "Checking GitHub releases...",
+                                                ))
+                                                .size(12.0)
+                                                .color(p.text_secondary),
+                                            );
+                                        }
+                                        UpdateUiState::Done(UpdateCheckResult::UpToDate {
+                                            latest_tag,
+                                        }) => {
+                                            let msg = match latest_tag {
+                                                Some(tag) => format!(
+                                                    "{} ({})",
+                                                    self.lang.t("已是最新版本", "Already up to date"),
+                                                    tag
+                                                ),
+                                                None => self
+                                                    .lang
+                                                    .t("已是最新版本", "Already up to date")
+                                                    .to_string(),
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(msg)
+                                                    .size(12.0)
+                                                    .color(p.success),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(self.lang.t(
+                                                                    "重新检查",
+                                                                    "Recheck",
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(p.text_secondary),
+                                                            )
+                                                            .min_size(Vec2::new(64.0, 22.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        trigger_check = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        UpdateUiState::Done(UpdateCheckResult::Available(info)) => {
+                                            release_summary = info.summary.clone();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} {}",
+                                                    self.lang.t("发现新版本", "New version"),
+                                                    info.tag_name
+                                                ))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.accent_text),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(self.lang.t(
+                                                                    "前往下载 ↗",
+                                                                    "Download ↗",
+                                                                ))
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(p.accent_text),
+                                                            )
+                                                            .fill(p.accent_soft)
+                                                            .stroke(Stroke::new(
+                                                                1.0,
+                                                                p.accent_border,
+                                                            ))
+                                                            .min_size(Vec2::new(76.0, 22.0)),
+                                                        )
+                                                        .on_hover_text(&info.html_url)
+                                                        .clicked()
+                                                    {
+                                                        open_download = Some(info.html_url.clone());
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        UpdateUiState::Done(UpdateCheckResult::Failed(err)) => {
+                                            let err_w = (ui.available_width() - 62.0).max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(err_w, 20.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(err)
+                                                                .size(11.5)
+                                                                .color(p.danger),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(err);
+                                                },
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    self.lang.t("重试", "Retry"),
+                                                                )
+                                                                .size(11.5)
+                                                                .color(p.text_secondary),
+                                                            )
+                                                            .min_size(Vec2::new(46.0, 22.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        trigger_check = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+
+                                if let Some(summary) = release_summary {
+                                    ui.add_space(4.0);
+                                    egui::Frame::new()
+                                        .fill(p.surface_elevated)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(9, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                egui::RichText::new(summary)
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                }
+
+                                if trigger_check {
+                                    self.trigger_manual_update_check(ctx);
+                                }
+                                if let Some(url) = open_download {
+                                    open_url_in_browser(&url);
+                                    self.set_toast(
+                                        self.lang.t(
+                                            "正在浏览器打开 GitHub Releases 下载页",
+                                            "Opening GitHub Releases download page",
+                                        ),
+                                        false,
+                                    );
+                                }
+                            });
+
+                        ui.add_space(14.0);
+
+                        // 3. 底栏本地离线隐私承诺
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.2, p.success);
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{}: {}",
-                                    self.lang.t("发现新版本", "New version available"),
-                                    info.tag_name
+                                egui::RichText::new(self.lang.t(
+                                    "完全本地离线 · 尺寸链工程与计算数据不上传",
+                                    "100% local & offline · Stack-up data never leaves your device",
                                 ))
-                                .strong()
-                                .color(p.accent_text),
+                                .size(12.0)
+                                .color(p.text_secondary),
                             );
-                            if let Some(ref sum) = info.summary {
-                                ui.label(egui::RichText::new(sum).size(11.0).color(p.text_secondary));
-                            }
-                            if primary_btn(ui, p, self.lang.t("前往下载页面", "Open Download Page"))
-                                .clicked()
-                            {
-                                open_url_in_browser(&info.html_url);
-                            }
-                        }
-                        UpdateCheckResult::Failed(err) => {
-                            ui.label(egui::RichText::new(err).color(p.danger));
+                        });
+                    }
+                    AboutTab::Shortcuts => {
+                        let sections: &[(&str, &[(&str, &str)])] = match self.lang {
+                            Lang::Zh => &[
+                                (
+                                    "工程存取与导出",
+                                    &[
+                                        ("Ctrl+N", "新建空白尺寸链工程"),
+                                        ("Ctrl+O", "打开 .zentol 工程文件"),
+                                        ("Ctrl+S / Ctrl+Shift+S", "保存当前工程 / 另存为"),
+                                        ("Ctrl+E", "导出 A4 矢量 PDF 工程计算书"),
+                                        ("Ctrl+Shift+C", "复制 Markdown 计算书至剪贴板"),
+                                    ],
+                                ),
+                                (
+                                    "尺寸链编辑与仿真",
+                                    &[
+                                        ("Enter (公差速查)", "解析国标/ISO 公差（如 40H7、GB/T 1804-m）"),
+                                        ("Alt+Up / Alt+Down", "上移 / 下移当前选中的组成环"),
+                                        ("F5", "切换随机种子并重跑百万次蒙特卡洛仿真"),
+                                    ],
+                                ),
+                                (
+                                    "画布与视图",
+                                    &[
+                                        ("单击 / 上下拖拽环", "画布表格三向高亮联动 / 调整标注层级"),
+                                        ("拖入文件到窗口", "打开 .zentol 工程或导入剖面参考底图"),
+                                        ("F1 / Esc", "打开关于与快捷键 / 关闭当前弹窗"),
+                                    ],
+                                ),
+                            ],
+                            Lang::En => &[
+                                (
+                                    "Project & Export",
+                                    &[
+                                        ("Ctrl+N", "New blank tolerance stack-up project"),
+                                        ("Ctrl+O", "Open .zentol project file"),
+                                        ("Ctrl+S / Ctrl+Shift+S", "Save project / Save As"),
+                                        ("Ctrl+E", "Export A4 vector PDF calculation report"),
+                                        ("Ctrl+Shift+C", "Copy Markdown report to clipboard"),
+                                    ],
+                                ),
+                                (
+                                    "Chain & Simulation",
+                                    &[
+                                        ("Enter (Tol Spec)", "Parse ISO 286 / GB/T 1804 spec (e.g. 40H7)"),
+                                        ("Alt+Up / Alt+Down", "Move selected chain dimension up / down"),
+                                        ("F5", "Advance seed & rerun Monte Carlo simulation"),
+                                    ],
+                                ),
+                                (
+                                    "Canvas & View",
+                                    &[
+                                        ("Click / Vertical Drag", "Sync selection / adjust loop label level"),
+                                        ("Drag & Drop File", "Open .zentol project or PNG/JPG backdrop"),
+                                        ("F1 / Esc", "Toggle About & Shortcuts / close dialog"),
+                                    ],
+                                ),
+                            ],
+                        };
+
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        for (title, rows) in sections {
+                            ui.label(
+                                egui::RichText::new(*title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_secondary),
+                            );
+                            egui::Frame::new()
+                                .fill(p.surface_subtle)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    for (keys, desc) in *rows {
+                                        ui.horizontal(|ui| {
+                                            paint_keycap(ui, p, keys);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(*desc)
+                                                            .size(12.0)
+                                                            .color(p.text_primary),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
                         }
                     }
                 }
             });
-        self.show_about = open;
+
+        if close_now || modal.should_close() {
+            self.show_about = false;
+        }
     }
 }
 
 impl eframe::App for ZenTolApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.titlebar_synced {
+            if sync_native_titlebar_theme(self.dark_theme) {
+                self.titlebar_synced = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+        self.poll_ipc_requests(&ctx);
         self.poll_background();
         self.handle_dropped_files(&ctx);
-
-        // 快捷键 Ctrl+S 保存 / Ctrl+O 打开
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-            self.save_current(false);
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
-            self.open_zentol_dialog();
-        }
+        self.handle_shortcuts(&ctx);
 
         let p = ThemePalette::for_mode(self.dark_theme);
 
@@ -870,6 +1491,41 @@ impl eframe::App for ZenTolApp {
         self.show_project_info_window(&ctx, &p);
         self.show_about_window(&ctx, &p);
     }
+}
+
+fn paint_pill(
+    ui: &mut egui::Ui,
+    fill: Color32,
+    border: Option<Color32>,
+    fg: Color32,
+    text: &str,
+) {
+    let mut frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 2));
+    if let Some(b) = border {
+        frame = frame.stroke(Stroke::new(1.0, b));
+    }
+    frame.show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+    });
+}
+
+fn paint_keycap(ui: &mut egui::Ui, p: &ThemePalette, text: &str) {
+    egui::Frame::new()
+        .fill(p.surface_elevated)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(11.0)
+                    .monospace()
+                    .color(p.text_primary),
+            );
+        });
 }
 
 fn sanitize_filename(name: &str) -> String {

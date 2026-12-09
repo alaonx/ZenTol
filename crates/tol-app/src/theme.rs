@@ -226,6 +226,25 @@ pub fn toolbar_toggle(ui: &mut egui::Ui, p: &ThemePalette, active: bool, text: &
     ui.add(btn)
 }
 
+/// 分段胶囊槽内的子选项按钮（如 关于 / 快捷键）
+pub fn segment_tab(ui: &mut egui::Ui, p: &ThemePalette, active: bool, text: &str) -> egui::Response {
+    let (fill, stroke, fg) = if active {
+        (
+            p.surface_elevated,
+            Stroke::new(1.0, if p.dark { p.accent_border } else { p.border_strong }),
+            p.accent_text,
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.text_secondary)
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).size(12.5).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(0.0, 23.0));
+    ui.add(btn)
+}
+
 /// 品牌主强调按钮
 pub fn primary_btn(ui: &mut egui::Ui, p: &ThemePalette, text: &str) -> egui::Response {
     let btn = egui::Button::new(

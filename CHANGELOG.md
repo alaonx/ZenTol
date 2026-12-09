@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.1
+
+系统集成、单实例与界面体验升级：
+
+- **Windows 系统集成与文件关联**：新增纯原生免管理员注册表集成（支持 `--register-context-menu` / `--unregister-context-menu`），覆盖 `.zentol` 工程文件的右键菜单「用 ZenTol 打开」、图标、`OpenWithProgids` / `OpenWithList` 与 `Applications\zentol.exe` 注册，并同步完善 Windows 安装包配置；同步支持 Windows 原生深/浅色标题栏自适应。
+- **单实例合并加载**：新增本机回环单实例守护，当主窗口已运行时，双击或右键打开 `.zentol` 工程自动转发至当前窗口加载并唤醒聚焦。
+- **全新「关于 / 快捷键」弹窗与快捷操作**：升级为居中阴影卡片式模态弹窗，内嵌品牌图标、开源仓库一键复制、GitHub Issues 反馈入口、完整五态手动版本检查及分组键帽快捷键速查面板，同时补充 `Ctrl+N`、`Ctrl+Shift+S`、`Ctrl+E`、`Ctrl+Shift+C`、`F5`、`F1` 等高频快捷键。
+
 ## v0.1.0
 
 ZenTol 首个正式开源版本发布：

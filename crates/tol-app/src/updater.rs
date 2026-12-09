@@ -9,7 +9,8 @@ use serde::Deserialize;
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_LATEST_PATH: &str = "/repos/alaonx/ZenTol/releases/latest";
 pub const GITHUB_REPO_URL: &str = "https://github.com/alaonx/ZenTol";
-pub const GITHUB_RELEASES_FALLBACK_URL: &str = "https://github.com/alaonx/ZenTol/releases";
+pub const GITHUB_ISSUES_URL: &str = "https://github.com/alaonx/ZenTol/issues";
+const GITHUB_RELEASES_FALLBACK_URL: &str = "https://github.com/alaonx/ZenTol/releases";
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
