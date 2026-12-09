@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tol-core",
+    "crates/tol-export",
+    "crates/tol-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/alaonx/ZenTol"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = "z"
+panic = "abort"
+
+# 尺寸链查表、百万次蒙特卡洛核心与矢量 PDF 引擎保持最高计算速度
+[profile.release.package.tol-core]
+opt-level = 3
+
+[profile.release.package.tol-export]
+opt-level = 3

@@ -1,0 +1,11 @@
+[package]
+name = "tol-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tol-core = { path = "../tol-core" }
+pdf-writer = "0.15"
+ab_glyph = "0.2"
+thiserror = "2"
