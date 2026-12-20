@@ -13,10 +13,17 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.1.1-0d9488?style=flat-square" alt="Version" height="20" />&nbsp;
-  <img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="License" height="20" />&nbsp;
+  <a href="https://github.com/alaonx/ZenTol/releases"><img src="https://img.shields.io/badge/version-v0.1.1-0d9488?style=flat-square" alt="Version" height="20" /></a>&nbsp;
+  <a href="https://github.com/alaonx/ZenTol/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10b981?style=flat-square" alt="License" height="20" /></a>&nbsp;
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-475569?style=flat-square" alt="Platform" height="20" />&nbsp;
-  <img src="https://img.shields.io/badge/Windows%20x64-7.89%20MB-0f172a?style=flat-square" alt="Binary Size" height="20" />
+  <img src="https://img.shields.io/badge/Windows%20x64-7.89%20MB-0f172a?style=flat-square" alt="Binary Size" height="20" />&nbsp;
+  <a href="https://github.com/alaonx/ZenTol/stargazers"><img src="https://img.shields.io/github/stars/alaonx/ZenTol?style=flat-square&logo=github&label=Stars&color=f59e0b" alt="GitHub Stars" height="20" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/alaonx/ZenTol/releases">下载最新版</a> ·
+  <a href="https://github.com/alaonx/ZenTol/issues">反馈问题与建议</a> ·
+  觉得好用？欢迎点个 <a href="https://github.com/alaonx/ZenTol">⭐ Star</a> 支持开源
 </p>
 
 ## 界面预览
@@ -53,6 +60,27 @@
 cargo test --workspace
 cargo build --release -p tol-app
 ```
+
+## 支持与反馈
+
+> [!TIP]
+> 如果 **ZenTol** 帮到了你的日常尺寸链校核、公差仿真或计算书输出工作，欢迎点击页面右上角的 **⭐ Star** 支持一下！
+> 你的每一颗 Star 都是我们持续维护这一套纯原生、完全离线、无广告开源工业工具的最大动力。
+>
+> 如有新的公差分布模型需求或工程计算书优化建议，欢迎随时提交 [GitHub Issues](https://github.com/alaonx/ZenTol/issues)，也欢迎把项目分享给身边的机械 / 结构工程师同行。
+
+## Zen 极简工业工具家族
+
+全部纯 Rust 原生构建、完全本地离线、Apache-2.0 开源——如果喜欢这一套极简工业工具，欢迎逐个点亮 ⭐ Star：
+
+| 项目 | 核心定位 | 格式 / 能力亮点 |
+| :--- | :--- | :--- |
+| **[ZenCAD](https://github.com/alaonx/ZenCAD)** | 旗舰轻量级完整 2D + 3D 离线 CAD | DWG / DXF / STEP / IGES / STL / 3MF / glTF / PDF 创建与编辑 |
+| **[Zen2D](https://github.com/alaonx/Zen2D)** | 2D CAD 无限画布极速看图器 | DWG / DXF + 原生多页 PDF + 图片混排、叠图比对与精准测量 |
+| **[Zen3D](https://github.com/alaonx/Zen3D)** | 离线轻量 3D CAD 看图与审图器 | STEP / IGES / STL / OBJ / 3MF / glTF 实心剖切、爆炸图与算重 |
+| **[ZenSpec](https://github.com/alaonx/ZenSpec)** | 机械工程师 Spotlight 级离线速查面板 | 公差配合、螺纹底孔、标准件、型材算重与切削参数秒查 |
+| **[ZenTol](https://github.com/alaonx/ZenTol)**（当前仓库） | 可视化 1D 尺寸链与公差分析器 | 极值法 / RSS / 百万次蒙特卡洛仿真与 A4 矢量 PDF 计算书 |
+| **[ZenNest](https://github.com/alaonx/ZenNest)** | 激光钣金审图核价与下料排料工具 | DXF / DWG 工艺质检高亮、自动算量报价与 1D 型材排料 |
 
 ## 隐私与开源协议
 
